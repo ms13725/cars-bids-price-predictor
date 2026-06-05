@@ -1,9 +1,3 @@
-#!/usr/bin/env python3
-"""
-CarsAndBids Web Scraper - Async Playwright-based Network Interception
-Scrapes sold vehicle auction data from carsandbids.com with pagination support.
-"""
-
 import asyncio
 import json
 import argparse
@@ -14,6 +8,8 @@ from typing import Optional, List, Dict, Any
 import logging
 import sys
 import random
+import math
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 try:
     from playwright.async_api import async_playwright, Page, Browser, BrowserContext
@@ -21,7 +17,6 @@ except ImportError:
     print("Error: playwright not installed. Run: pip install playwright")
     sys.exit(1)
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
@@ -35,19 +30,22 @@ HEADLESS_USER_AGENT = (
 
 
 def normalize_url_param(param: str) -> str:
-    """
-    Normalize make/model names for URL usage.
-    
-    Converts spaces to hyphens and lowercases the parameter.
-    E.g., "Aston Martin" → "aston-martin"
-    
-    Args:
-        param: Raw make or model name
-        
-    Returns:
-        Normalized URL-safe parameter
-    """
     return param.strip().lower().replace(" ", "-")
+
+
+def parse_since_checkpoint(since: str) -> datetime:
+    """Parse a checkpoint string as an aware UTC datetime.
+
+    Accepts either a full ISO timestamp or a date-only value like YYYY-MM-DD.
+    Date-only values are normalized to midnight UTC.
+    """
+    if len(since) == 10:
+        return datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+    parsed_since = datetime.fromisoformat(since.replace("Z", "+00:00"))
+    if parsed_since.tzinfo is None:
+        return parsed_since.replace(tzinfo=timezone.utc)
+    return parsed_since
 
 
 class CarsAndBidsScraper:
@@ -86,7 +84,7 @@ class CarsAndBidsScraper:
         self.checkpoint_time = None
         if since:
             try:
-                self.checkpoint_time = datetime.fromisoformat(since.replace('Z', '+00:00'))
+                self.checkpoint_time = parse_since_checkpoint(since)
                 logger.info(f"Checkpoint set to: {self.checkpoint_time}")
             except ValueError:
                 logger.error(f"Invalid ISO timestamp format: {since}")
@@ -154,7 +152,7 @@ class CarsAndBidsScraper:
                             logger.info(
                                 f"Checkpoint reached: {auction_end} < {self.checkpoint_time}"
                             )
-                            continue
+                            break
                     except ValueError:
                         logger.warning(f"Invalid auction_end format: {auction_end_str}")
                 
@@ -163,15 +161,22 @@ class CarsAndBidsScraper:
                     "id": item.get("id"),
                     "title": item.get("title"),
                     "sub_title": item.get("sub_title"),
+                    "transmission": item.get("transmission"),
                     "mileage": item.get("mileage"),
                     "sale_amount": item.get("sale_amount"),
                     "auction_end": item.get("auction_end")
                 }
                 
                 # Validate required fields present
-                if not all(auction_record.values()):
+                missing_fields = [key for key, value in auction_record.items() if not value]
+                
+                if missing_fields:
+                    # Safely grab the ID and Title for logging (falling back to "Unknown" just in case they are the missing ones)
+                    a_id = auction_record.get("id") or "Unknown ID"
+                    a_title = auction_record.get("title") or "Unknown Title"
+                    
                     logger.warning(
-                        f"Skipping auction with missing fields: {auction_record}"
+                        f"Skipping auction '{a_title}' (ID: {a_id}) - Missing fields: {', '.join(missing_fields)}"
                     )
                     continue
                 
@@ -181,80 +186,6 @@ class CarsAndBidsScraper:
             logger.error(f"Error extracting auctions from payload: {e}")
         
         return auctions
-    
-    async def wait_for_next_page_button(self, page: Page, timeout: int = 10000) -> bool:
-        """
-        Wait for and locate the next page button.
-        
-        Args:
-            page: Playwright page object
-            timeout: Timeout in milliseconds
-            
-        Returns:
-            True if next page button found and clickable, False otherwise
-        """
-        try:
-            # Common selectors for pagination buttons
-            selectors = [
-                'button:has-text("Next")',
-                'button[aria-label*="Next"]',
-                'a:has-text("Next")',
-                '[data-testid="pagination-next"]',
-                '.pagination button:last-child'
-            ]
-            
-            for selector in selectors:
-                try:
-                    elements = page.locator(selector)
-                    for index in range(await elements.count()):
-                        element = elements.nth(index)
-                        if await element.is_visible(timeout=2000):
-                            if not await element.is_disabled():
-                                return True
-                except:
-                    continue
-            
-            logger.debug("Next page button not found or disabled")
-            return False
-        
-        except Exception as e:
-            logger.warning(f"Error checking for next page button: {e}")
-            return False
-
-    async def dismiss_login_popup(self, page: Page) -> bool:
-        """Close the sign in/up popup if it appears."""
-        try:
-            selectors = [
-                'body.modal-open div.cnb-modal button.close[aria-label="Close"]',
-                'div.cnb-modal button.close[aria-label="Close"]',
-                'button.close[aria-label="Close"]',
-                'button.close.dismiss',
-            ]
-
-            for selector in selectors:
-                try:
-                    elements = page.locator(selector)
-                    for index in range(await elements.count()):
-                        element = elements.nth(index)
-                        if await element.is_visible(timeout=1000):
-                            if not await element.is_disabled():
-                                await element.click(force=True)
-                                with suppress(Exception):
-                                    await page.locator('div.cnb-modal').wait_for(
-                                        state='hidden',
-                                        timeout=3000,
-                                    )
-                                logger.info("Dismissed login popup")
-                                await asyncio.sleep(0.5)
-                                return True
-                except:
-                    continue
-
-            return False
-
-        except Exception as e:
-            logger.debug(f"Error dismissing login popup: {e}")
-            return False
 
     async def wait_for_intercepted_responses(self, timeout: float = 10.0) -> bool:
         """Wait until the response listener captures at least one new payload."""
@@ -266,52 +197,6 @@ class CarsAndBidsScraper:
             await asyncio.sleep(0.2)
 
         return False
-    
-    async def click_next_page(self, page: Page) -> bool:
-        """
-        Click the next page button to trigger pagination.
-        
-        Args:
-            page: Playwright page object
-            
-        Returns:
-            True if click succeeded, False otherwise
-        """
-        try:
-            await self.dismiss_login_popup(page)
-
-            selectors = [
-                'button:has-text("Next")',
-                'button[aria-label*="Next"]',
-                'a:has-text("Next")',
-                '[data-testid="pagination-next"]',
-                '.pagination button:last-child'
-            ]
-            
-            for selector in selectors:
-                try:
-                    elements = page.locator(selector)
-                    for index in range(await elements.count()):
-                        element = elements.nth(index)
-                        if await element.is_visible(timeout=2000):
-                            if not await element.is_disabled():
-                                await element.click()
-                                logger.info("Clicked next page button")
-                                delay = self.rate_limit_delay
-                                if getattr(self, 'jitter', False):
-                                    delay = self.rate_limit_delay * random.uniform(0.5, 1.5)
-                                    logger.debug(f"Using jittered delay: {delay:.2f}s")
-                                await asyncio.sleep(delay)
-                                return True
-                except:
-                    continue
-            
-            logger.debug("Failed to click next page button")
-            return False
-        
-        except Exception as e:
-            logger.error(f"Error clicking next page button: {e}")
-            return False
     
     async def scrape(self, make: Optional[str] = None, model: Optional[str] = None) -> None:
         """
@@ -376,51 +261,75 @@ class CarsAndBidsScraper:
                     f"auctions so far"
                 )
                 
-                # Pagination loop
-                max_pages = 100  # Safety limit
-                while self.page_count < max_pages and not self.should_stop:
-                    await self.dismiss_login_popup(page)
-
-                    # Check if next page button exists and is clickable
-                    has_next = await self.wait_for_next_page_button(page)
-                    if not has_next:
-                        logger.info("No more pages available")
+                # Pagination logic
+                if self.total_auctions == 0:
+                    logger.warning("Total auctions is 0. Stopping.")
+                    return
+                    
+                total_pages = math.ceil(self.total_auctions / 30)
+                logger.info(f"Total calculated pages to fetch: {total_pages}")
+                
+                if total_pages <= 1:
+                    logger.info("Only one page of results available.")
+                    return
+                
+                # Extract the base URL and parameters from the first page load
+                # This ensures we capture the active ss_id (Search Session ID)
+                current_url = page.url
+                parsed_url = urlparse(current_url)
+                query_params = parse_qs(parsed_url.query)
+                
+                # Direct URL Navigation Loop
+                for current_page in range(2, total_pages + 1):
+                    if self.should_stop:
+                        logger.info("Checkpoint reached, stopping pagination")
                         break
+                        
+                    # reconstruct the URL with the new page parameter
+                    query_params['page'] = [str(current_page)]
+                    new_query = urlencode(query_params, doseq=True)
+                    next_page_url = urlunparse((
+                        parsed_url.scheme,
+                        parsed_url.netloc,
+                        parsed_url.path,
+                        parsed_url.params,
+                        new_query,
+                        parsed_url.fragment
+                    ))
                     
-                    # Clear previous responses and click next
-                    self.intercepted_responses.clear()
-                    clicked = await self.click_next_page(page)
+                    logger.info(f"Navigating directly to page {current_page}/{total_pages}...")
                     
-                    if not clicked:
-                        logger.warning("Failed to click next page, stopping pagination")
-                        break
-                    
-                    # Wait for the next page's network payload before counting it.
+                    # Clear previous network responses before moving
+                    self.intercepted_responses.clear()                    
+                    await page.goto(next_page_url, wait_until="domcontentloaded")                    
                     if not await self.wait_for_intercepted_responses(timeout=10):
-                        logger.warning("Timed out waiting for next page data, stopping pagination")
+                        logger.warning(f"Timed out waiting for data on page {current_page}")
                         break
-                    
-                    # Process new batch
+                        
+                    # Process the new batch of auctions
                     page_auctions_count = 0
                     for response_payload in self.intercepted_responses:
                         auctions = self.extract_sold_auctions(response_payload)
                         self.collected_auctions.extend(auctions)
                         page_auctions_count += len(auctions)
                     
-                    self.page_count += 1
+                    self.page_count = current_page
                     logger.info(
                         f"Page {self.page_count}: Collected {page_auctions_count} auctions, "
                         f"total: {len(self.collected_auctions)}"
                     )
                     
-                    if self.should_stop:
-                        logger.info("Checkpoint reached, stopping pagination")
-                        break
-        
+                    # Apply delay with optional jitter before next page load
+                    delay = self.rate_limit_delay
+                    if getattr(self, 'jitter', False):
+                        delay = self.rate_limit_delay * random.uniform(0.5, 1.5)
+                        logger.debug(f"Using jittered delay: {delay:.2f}s")
+                    await asyncio.sleep(delay)
+                    
         except Exception as e:
             logger.error(f"Scraping error: {e}", exc_info=True)
             raise
-        
+            
         finally:
             if page:
                 with suppress(Exception):
