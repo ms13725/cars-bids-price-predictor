@@ -3,4 +3,5 @@ models
 __pycache__
 .idea
 .vscode
+.claude
 .DS_Store
