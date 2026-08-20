@@ -1,6 +1,6 @@
-# CarsAndBids Web Scraper
+# Exotic Car Auction Price Predictor
 
-A high-performance asynchronous web scraper for carsandbids.com using Playwright's network interception layer.
+An end-to-end pipeline that scrapes sold auction data from carsandbids.com and predicts a vehicle's sale price from its make, model, year, mileage, and transmission — built on a high-performance asynchronous scraper using Playwright's network interception layer.
 
 ## Features
 
