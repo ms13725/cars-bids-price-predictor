@@ -1,12 +1,19 @@
-"""Train and compare price-prediction models on the processed auction dataset.
+"""Train and compare price-prediction models on train/val splits produced by
+modeling/dataset.py. Hyperparameters come from modeling/tune.py's output
+(models/tuning_results.json) - this script's job is to refit each family with
+its tuned params on train, pick a winner by val performance, and persist the
+final pipeline (refit on train+val) for predict.py/evaluate.py to use.
+
+The test split is never read here - see modeling/evaluate.py.
 
 Usage:
     python modeling/train.py
-    python modeling/train.py --models linear random_forest --cv 5 --test-size 0.15
+    python modeling/train.py --models linear ridge
 """
 
 import argparse
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
@@ -16,8 +23,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.metrics import make_scorer, mean_absolute_error, r2_score, root_mean_squared_error
-from sklearn.model_selection import KFold, cross_validate, train_test_split
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -26,10 +32,10 @@ NUMERIC_COLS = ["year", "mileage", "auction_month", "no_reserve", "has_inspectio
 TARGET_COL = "sale_amount"
 
 MODEL_FACTORIES = {
-    "linear": lambda: LinearRegression(),
-    "ridge": lambda: Ridge(),
-    "random_forest": lambda: RandomForestRegressor(random_state=42),
-    "gradient_boosting": lambda: GradientBoostingRegressor(random_state=42),
+    "linear": lambda **kw: LinearRegression(**kw),
+    "ridge": lambda **kw: Ridge(**kw),
+    "random_forest": lambda **kw: RandomForestRegressor(random_state=42, **kw),
+    "gradient_boosting": lambda **kw: GradientBoostingRegressor(random_state=42, **kw),
 }
 
 
@@ -48,22 +54,25 @@ def build_preprocessor() -> ColumnTransformer:
     ])
 
 
-def build_pipeline(model_name: str) -> Pipeline:
+def build_pipeline(model_name: str, params: dict = None) -> Pipeline:
+    """params, if given, uses the "model__"-prefixed keys tune.py's
+    GridSearchCV/RandomizedSearchCV produces (since the search ran over the
+    full pipeline) - the prefix is stripped before constructing a fresh
+    estimator here.
+    """
+    model_params = {k.removeprefix("model__"): v for k, v in (params or {}).items()}
     return Pipeline([
         ("preprocess", build_preprocessor()),
-        ("model", MODEL_FACTORIES[model_name]()),
+        ("model", MODEL_FACTORIES[model_name](**model_params)),
     ])
 
 
-def dollar_mae_scorer(estimator, X, y_log):
-    """MAE in dollar space, for use as a cross_validate scorer on a log1p target."""
-    preds_log = estimator.predict(X)
-    return -mean_absolute_error(np.expm1(y_log), np.expm1(preds_log))
-
-
-def evaluate_holdout(pipeline: Pipeline, X_test: pd.DataFrame, y_test_log: pd.Series) -> dict:
-    preds_log = pipeline.predict(X_test)
-    y_true = np.expm1(y_test_log)
+def evaluate_predictions(pipeline: Pipeline, X: pd.DataFrame, y_log: pd.Series) -> dict:
+    """Dollar-space MAE/RMSE/R2 for a pipeline trained on a log1p target.
+    Reused for both val comparison here and test scoring in evaluate.py.
+    """
+    preds_log = pipeline.predict(X)
+    y_true = np.expm1(y_log)
     y_pred = np.expm1(preds_log)
     return {
         "mae": mean_absolute_error(y_true, y_pred),
@@ -72,82 +81,103 @@ def evaluate_holdout(pipeline: Pipeline, X_test: pd.DataFrame, y_test_log: pd.Se
     }
 
 
+def load_tuning_results(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    with open(path) as f:
+        data = json.load(f)
+    return data.get("results", {})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train and compare car price prediction models")
-    parser.add_argument("--data", default="data/processed/auctions.csv", help="Processed dataset CSV")
+    parser.add_argument("--data-dir", default="data/processed", help="Directory with train.csv/val.csv")
+    parser.add_argument("--tuning-results", default="models/tuning_results.json")
     parser.add_argument(
         "--models", nargs="+", choices=list(MODEL_FACTORIES), default=list(MODEL_FACTORIES),
         help="Model families to train and compare"
     )
-    parser.add_argument("--cv", type=int, default=5, help="Number of cross-validation folds")
-    parser.add_argument("--test-size", type=float, default=0.15, help="Held-out fraction for final reported metrics")
     parser.add_argument("--output-dir", default="models", help="Directory to save trained pipelines")
     args = parser.parse_args()
 
-    df = pd.read_csv(args.data)
-    print(f"Loaded {len(df)} rows from {args.data}")
+    data_dir = Path(args.data_dir)
+    train_df = pd.read_csv(data_dir / "train.csv")
+    val_df = pd.read_csv(data_dir / "val.csv")
+    print(f"Loaded {len(train_df)} train rows, {len(val_df)} val rows from {data_dir}")
 
-    X = df[CATEGORICAL_COLS + NUMERIC_COLS]
-    y_log = np.log1p(df[TARGET_COL])
+    tuning_results = load_tuning_results(Path(args.tuning_results))
 
-    X_train, X_test, y_train_log, y_test_log = train_test_split(
-        X, y_log, test_size=args.test_size, random_state=42
-    )
+    X_train = train_df[CATEGORICAL_COLS + NUMERIC_COLS]
+    y_train_log = np.log1p(train_df[TARGET_COL])
+    X_val = val_df[CATEGORICAL_COLS + NUMERIC_COLS]
+    y_val_log = np.log1p(val_df[TARGET_COL])
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    kfold = KFold(n_splits=args.cv, shuffle=True, random_state=42)
     results = []
-    fitted_pipelines = {}
+    train_only_pipelines = {}
 
     for model_name in args.models:
-        pipeline = build_pipeline(model_name)
-
-        cv_scores = cross_validate(
-            pipeline, X_train, y_train_log, cv=kfold,
-            scoring=make_scorer(lambda y_true, y_pred: -mean_absolute_error(np.expm1(y_true), np.expm1(y_pred))),
-        )
-        cv_mae = -cv_scores["test_score"]
-
+        params = tuning_results.get(model_name, {}).get("best_params")
+        pipeline = build_pipeline(model_name, params)
         pipeline.fit(X_train, y_train_log)
-        holdout = evaluate_holdout(pipeline, X_test, y_test_log)
+
+        val_metrics = evaluate_predictions(pipeline, X_val, y_val_log)
 
         results.append({
             "model": model_name,
-            "cv_mae_mean": cv_mae.mean(),
-            "cv_mae_std": cv_mae.std(),
-            "holdout_mae": holdout["mae"],
-            "holdout_rmse": holdout["rmse"],
-            "holdout_r2": holdout["r2"],
+            "tuned": params is not None,
+            "val_mae": val_metrics["mae"],
+            "val_rmse": val_metrics["rmse"],
+            "val_r2": val_metrics["r2"],
         })
-        fitted_pipelines[model_name] = pipeline
+        train_only_pipelines[model_name] = pipeline
 
         joblib.dump(pipeline, output_dir / f"{model_name}_pipeline.joblib")
 
-    results_df = pd.DataFrame(results).sort_values("cv_mae_mean")
-    print("\n=== Model comparison (dollar-space metrics) ===")
+    results_df = pd.DataFrame(results).sort_values("val_mae")
+    print("\n=== Model comparison (val split, dollar-space metrics) ===")
     print(results_df.to_string(index=False, formatters={
-        "cv_mae_mean": "${:,.0f}".format,
-        "cv_mae_std": "${:,.0f}".format,
-        "holdout_mae": "${:,.0f}".format,
-        "holdout_rmse": "${:,.0f}".format,
-        "holdout_r2": "{:.3f}".format,
+        "val_mae": "${:,.0f}".format,
+        "val_rmse": "${:,.0f}".format,
+        "val_r2": "{:.3f}".format,
     }))
 
     best_model_name = results_df.iloc[0]["model"]
-    best_pipeline = fitted_pipelines[best_model_name]
-    joblib.dump(best_pipeline, output_dir / "best_pipeline.joblib")
-    print(f"\nBest model: {best_model_name} (saved as {output_dir / 'best_pipeline.joblib'})")
+    best_params = tuning_results.get(best_model_name, {}).get("best_params")
 
-    # Shared across all saved pipelines (derived from the training data, not
-    # a specific model) - predict.py uses this to warn about unseen categories.
+    # Refit the winner on train+val combined - once model/hyperparameter
+    # selection is locked in, there's no reason to leave val's rows unused
+    # in the deployed model. The test split is still never touched here.
+    train_val_df = pd.concat([train_df, val_df], ignore_index=True)
+    X_train_val = train_val_df[CATEGORICAL_COLS + NUMERIC_COLS]
+    y_train_val_log = np.log1p(train_val_df[TARGET_COL])
+
+    best_pipeline = build_pipeline(best_model_name, best_params)
+    best_pipeline.fit(X_train_val, y_train_val_log)
+    joblib.dump(best_pipeline, output_dir / "best_pipeline.joblib")
+    print(f"\nBest model: {best_model_name} (saved as {output_dir / 'best_pipeline.joblib'}, "
+          f"refit on train+val = {len(train_val_df)} rows)")
+
+    # Shared across all saved pipelines (derived from the data the deployed
+    # model was actually fit on) - predict.py uses this to warn about unseen
+    # categories.
     known_categories = {
-        col: sorted(str(v) for v in X_train[col].dropna().unique())
+        col: sorted(str(v) for v in X_train_val[col].dropna().unique())
         for col in CATEGORICAL_COLS
     }
     with open(output_dir / "categories.json", "w") as f:
         json.dump(known_categories, f, indent=2)
+
+    training_report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "chosen_model": best_model_name,
+        "val_metrics_per_family": results,
+        "split_sizes": {"train": len(train_df), "val": len(val_df)},
+    }
+    with open(output_dir / "training_report.json", "w") as f:
+        json.dump(training_report, f, indent=2)
 
 
 if __name__ == "__main__":

@@ -8,17 +8,12 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-# Explicit list (not a blind glob of data/*.jsonl) so scratch/duplicate files
-# like temp.jsonl and vip.jsonl are excluded from training data.
-RAW_FILES = [
-    "bimmer.jsonl",
-    "corvette.jsonl",
-    "mazda.jsonl",
-    "porsche.jsonl",
-    "volvo.jsonl",
-    "dodge_viper.jsonl",
-    "audi_r8.jsonl",
-]
+from modeling.config import ALL_SOURCES
+
+# Derived from the shared registry (not a blind glob of data/*.jsonl) so
+# scratch/duplicate files like temp.jsonl and vip.jsonl are excluded from
+# training data, and the scrape orchestrator and feature builder can't drift.
+RAW_FILES = [s.file for s in ALL_SOURCES]
 
 # See scraper.py's CORE_REQUIRED_FIELDS comment: this mapping is inferred by
 # correlating the transmission code with "Manual" mentions in sub_title. It

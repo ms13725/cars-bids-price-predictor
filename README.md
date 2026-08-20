@@ -12,6 +12,7 @@ A high-performance asynchronous web scraper for carsandbids.com using Playwright
 - **Rate Limiting**: Configurable delays between pagination requests, with optional jitter
 - **JSONL Output**: Line-delimited JSON for streaming and incremental storage
 - **Comprehensive Logging**: Detailed debug and error reporting
+- **Price Prediction Pipeline**: `modeling/` turns scraped data into a trained model, with a reproducible train/validation/test split, per-family hyperparameter tuning, and both MAE/R² and threshold-based accuracy reporting
 
 ## Installation
 
@@ -162,22 +163,46 @@ $ python scraper.py dodge viper
 
 ## Price Prediction
 
-Once you have scraped data in `data/`, build a training dataset and train models:
+The `modeling/` package turns scraped JSONL into a trained, evaluated price-prediction pipeline, with a proper train/validation/test split so reported accuracy isn't overstated by tuning against the same data it's measured on.
+
+### 1. Expand the dataset (optional)
+
+`modeling/config.py` lists every make/model this project scrapes: the original 7 (BMW, Chevrolet Corvette, Mazda, Porsche, Volvo, Dodge Viper, Audi R8) plus 17 exotic/luxury makes (Ferrari, Lamborghini, McLaren, Aston Martin, Bentley, Rolls-Royce, Maserati, Mercedes-Benz, Jaguar, Lotus, Acura NSX, Nissan GT-R, Lexus, Alfa Romeo, Tesla, Land Rover, Cadillac). To scrape makes not yet in `data/`:
 
 ```bash
-python -m modeling.features                # writes data/processed/auctions.csv
-python modeling/train.py                    # trains/compares models, saves to models/
+python scrape_exotic_makes.py                              # scrapes only what's missing
+python scrape_exotic_makes.py --force                       # re-scrape everything
+python scrape_exotic_makes.py --makes ferrari lamborghini    # just these
 ```
 
-`train.py` compares linear regression, ridge regression, random forest, and gradient boosting
-models (all scikit-learn) using cross-validation and a held-out test split, then saves the
-best-performing pipeline to `models/best_pipeline.joblib`.
+Each make is scraped to a temp file and only promoted over `data/<file>` on success, so a rate-limited or empty run can never overwrite good data with nothing; failures are retried once and logged to `data/scrape_run_log.json` instead of aborting the whole batch.
 
-Predict a sale price for a car:
+### 2. Build features and a reproducible split
+
+```bash
+python -m modeling.features    # writes data/processed/auctions.csv
+python -m modeling.dataset     # writes data/processed/{train,val,test}.csv + split_manifest.json
+```
+
+The split is stratified by make (default 70/15/15, seed 42), so every make is proportionally represented across all three sets, and re-running produces an identical split.
+
+### 3. Tune, train, and evaluate
+
+```bash
+python -m modeling.tune        # hyperparameter search per model family (train split only) -> models/tuning_results.json
+python -m modeling.train       # fits tuned models, picks a winner on val, refits on train+val -> models/best_pipeline.joblib
+python -m modeling.evaluate    # scores the winner on the untouched test split -> models/evaluation_report.json, models/test_predictions.csv
+```
+
+`train.py` compares linear regression (untuned baseline), ridge, random forest, and gradient boosting, all scikit-learn, selecting a winner by validation MAE. The test split is read only by `evaluate.py`, and only once — every earlier stage sees train/val exclusively, so the final numbers aren't the product of indirectly fitting to the same data they're measured on. `evaluate.py` reports MAE/RMSE/R² alongside threshold-based accuracy ("X% of predictions within 10% of actual price"), both overall and per make.
+
+### 4. Predict a price
 
 ```bash
 python predict.py --make porsche --model 911 --year 2015 --mileage 30000 --transmission manual
 ```
+
+Warns rather than silently guessing if the given make/model wasn't present in the training data (checked against `models/categories.json`).
 
 ## Dependencies
 
@@ -211,8 +236,7 @@ playwright install chromium
 ## Future Enhancements
 
 - Database backend for JSONL data
-- Batch multi-make/model scraping
 - Automated scheduling with cron/APScheduler
 - Price history tracking and trend analysis
-- Broader data collection across more makes/models for a larger training set
-- xgboost/lightgbm as additional model options in `modeling/train.py`
+- Detail-page scraping for VIN, color, drivetrain, and options (not available from the search API)
+- xgboost/lightgbm as additional model options in `modeling/tune.py`
