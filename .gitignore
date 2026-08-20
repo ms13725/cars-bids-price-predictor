@@ -1,4 +1,6 @@
 data
+models
+__pycache__
 .idea
 .vscode
 .DS_Store

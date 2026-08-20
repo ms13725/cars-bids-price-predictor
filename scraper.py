@@ -28,6 +28,11 @@ HEADLESS_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 )
 
+# Fields that must be present for an auction record to be kept.
+CORE_REQUIRED_FIELDS = (
+    "id", "title", "sub_title", "transmission", "mileage", "sale_amount", "auction_end"
+)
+
 
 def normalize_url_param(param: str) -> str:
     return param.strip().lower().replace(" ", "-")
@@ -96,12 +101,25 @@ class CarsAndBidsScraper:
         self.page_count = 0
         self.should_stop = False
         self.intercepted_responses = []
+        self.queried_make = None
+        self.queried_model = None
     
     async def intercept_network_response(self, response) -> None:
         """Capture and parse /v2/autos/auctions network responses."""
         try:
             url = response.url
-            if "/v2/autos/auctions" in url and "status=closed" in url:
+            # The site fires two /v2/autos/auctions?status=closed requests per
+            # page: a "notable"/featured subset (is_notable=true, limit=20)
+            # and the full result set (limit=30) used for pagination. Only
+            # the latter should be captured - mixing in the notable endpoint
+            # would both duplicate/skew records and corrupt total_auctions
+            # (whichever response's "total" arrives first wins, per the
+            # total_auctions == 0 check below).
+            if (
+                "/v2/autos/auctions" in url
+                and "status=closed" in url
+                and "is_notable=true" not in url
+            ):
                 try:
                     payload = await response.json()
                     self.intercepted_responses.append(payload)
@@ -156,7 +174,14 @@ class CarsAndBidsScraper:
                     except ValueError:
                         logger.warning(f"Invalid auction_end format: {auction_end_str}")
                 
-                # Extract required fields
+                # Extract fields. `transmission` is a numeric code from the API
+                # (values 1, 2 observed). Empirically: sub_title mentions of
+                # "Manual" correlate with transmission=2, and its absence
+                # correlates with transmission=1, suggesting
+                # 1=Automatic/DCT, 2=Manual. This is an INFERRED mapping, not
+                # documented by carsandbids.com - verify against a larger
+                # sample before treating as ground truth (see
+                # modeling/features.py TRANSMISSION_MAP).
                 auction_record = {
                     "id": item.get("id"),
                     "title": item.get("title"),
@@ -164,12 +189,23 @@ class CarsAndBidsScraper:
                     "transmission": item.get("transmission"),
                     "mileage": item.get("mileage"),
                     "sale_amount": item.get("sale_amount"),
-                    "auction_end": item.get("auction_end")
+                    "auction_end": item.get("auction_end"),
+                    # Best-effort fields: kept even when absent/falsy, never
+                    # cause a record to be dropped (see CORE_REQUIRED_FIELDS).
+                    "location": item.get("location"),
+                    "no_reserve": item.get("no_reserve"),
+                    "has_inspection": item.get("has_inspection"),
+                    "queried_make": self.queried_make,
+                    "queried_model": self.queried_model,
                 }
-                
-                # Validate required fields present
-                missing_fields = [key for key, value in auction_record.items() if not value]
-                
+
+                # Validate only the core fields. Using auction_record.items()
+                # here would incorrectly flag no_reserve/has_inspection as
+                # "missing" whenever they're legitimately False.
+                missing_fields = [
+                    key for key in CORE_REQUIRED_FIELDS if not auction_record.get(key)
+                ]
+
                 if missing_fields:
                     # Safely grab the ID and Title for logging (falling back to "Unknown" just in case they are the missing ones)
                     a_id = auction_record.get("id") or "Unknown ID"
@@ -211,9 +247,15 @@ class CarsAndBidsScraper:
 
         # Normalize make (and model if provided) for URL compatibility
         make_normalized = normalize_url_param(make)
+        model_normalized = normalize_url_param(model) if model else None
 
-        if model:
-            model_normalized = normalize_url_param(model)
+        # Stash the queried make/model so extract_sold_auctions can tag
+        # records with the reliably-known search terms (avoids having to
+        # regex-parse them back out of free-text titles downstream).
+        self.queried_make = make_normalized
+        self.queried_model = model_normalized
+
+        if model_normalized:
             url = f"https://carsandbids.com/search/{make_normalized}/{model_normalized}"
         else:
             url = f"https://carsandbids.com/search/{make_normalized}"

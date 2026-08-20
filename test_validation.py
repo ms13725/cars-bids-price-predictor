@@ -21,6 +21,7 @@ def test_extract_sold_auctions():
                 "id": "test-1",
                 "title": "2009 Dodge Viper",
                 "sub_title": "ACR Edition",
+                "transmission": 2,
                 "mileage": 15000,
                 "sale_amount": 75000,
                 "auction_end": "2026-02-15T18:30:00Z",
@@ -30,6 +31,7 @@ def test_extract_sold_auctions():
                 "id": "test-2",
                 "title": "2012 Dodge Viper",
                 "sub_title": "SRT Edition",
+                "transmission": 1,
                 "mileage": 25000,
                 "sale_amount": 85000,
                 "auction_end": "2026-02-16T18:30:00Z",
@@ -39,6 +41,7 @@ def test_extract_sold_auctions():
                 "id": "test-3",
                 "title": "2015 Dodge Viper",
                 "sub_title": "ACR Edition",
+                "transmission": 2,
                 "mileage": 10000,
                 "sale_amount": 95000,
                 "auction_end": "2026-02-17T18:30:00Z",
@@ -84,6 +87,7 @@ def test_jsonl_format():
             "id": "1",
             "title": "Car 1",
             "sub_title": "Subtitle 1",
+            "transmission": 1,
             "mileage": 10000,
             "sale_amount": 50000,
             "auction_end": "2026-02-15T18:30:00Z"
@@ -92,6 +96,7 @@ def test_jsonl_format():
             "id": "2",
             "title": "Car 2",
             "sub_title": "Subtitle 2",
+            "transmission": 2,
             "mileage": 20000,
             "sale_amount": 60000,
             "auction_end": "2026-02-16T18:30:00Z"
@@ -140,26 +145,43 @@ def test_iso_timestamp_parsing():
 
 def test_required_fields_validation():
     """Test that all required fields are present."""
-    
-    required_fields = {"id", "title", "sub_title", "mileage", "sale_amount", "auction_end"}
-    
+
+    required_fields = {"id", "title", "sub_title", "transmission", "mileage", "sale_amount", "auction_end"}
+
     auction_record = {
         "id": "123",
         "title": "2009 Dodge Viper",
         "sub_title": "ACR Edition",
+        "transmission": 2,
         "mileage": 15000,
         "sale_amount": 75000,
         "auction_end": "2026-02-15T18:30:00Z"
     }
-    
+
     # Check all fields present
     assert set(auction_record.keys()) == required_fields, "Missing required fields"
     assert all(auction_record.values()), "All fields should have non-null values"
-    
-    # Test with missing field
-    incomplete = {k: v for k, v in auction_record.items() if k != "mileage"}
+
+    # Test with missing field (value present but falsy/None, not the key removed -
+    # removing the key entirely wouldn't leave a falsy value to detect)
+    incomplete = {**auction_record, "mileage": None}
     assert not all(incomplete.values()), "Incomplete record should have None/missing"
-    
+
+    # Best-effort fields (location, no_reserve, has_inspection, queried_make,
+    # queried_model) should never count toward "missing" - in particular a
+    # legitimate False value (e.g. no_reserve=False) must not be treated as
+    # missing just because it's falsy.
+    record_with_optional_fields = {
+        **auction_record,
+        "location": None,
+        "no_reserve": False,
+        "has_inspection": False,
+        "queried_make": "dodge",
+        "queried_model": None,
+    }
+    missing_core = [key for key in required_fields if not record_with_optional_fields.get(key)]
+    assert not missing_core, "Optional falsy fields should not affect core-field validation"
+
     print("✓ Required fields validation test passed")
 
 

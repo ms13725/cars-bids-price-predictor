@@ -74,15 +74,20 @@ The scraper outputs line-delimited JSON (JSONL) with the following fields for ea
 {
   "id": "12345",
   "title": "2009 Dodge Viper ACR",
-  "sub_title": "Premium Condition",
-  "transmission": "6-Speed Manual",
-  "mileage": 15000,
+  "sub_title": "Premium Condition, 6-Speed Manual",
+  "transmission": 2,
+  "mileage": "15,100 Miles",
   "sale_amount": 75000,
-  "auction_end": "2026-02-15T18:30:00Z"
+  "auction_end": "2026-02-15T18:30:00Z",
+  "location": "Gilbert, AZ 85297",
+  "no_reserve": false,
+  "has_inspection": false,
+  "queried_make": "dodge",
+  "queried_model": "viper"
 }
 ```
 
-Each line is a complete JSON object representing one auction.
+Each line is a complete JSON object representing one auction. `transmission` is a numeric code from the site's API (`1` and `2` observed, inferred to mean automatic/DCT and manual respectively - not officially documented). `queried_make`/`queried_model` are the normalized search terms used for this scrape run (`queried_model` is `null` when the scrape covered a whole make with no specific model). `location`, `no_reserve`, and `has_inspection` are best-effort - a missing/`null` value here never causes the record to be dropped.
 
 ## Checkpoint Feature
 
@@ -155,10 +160,30 @@ $ python scraper.py dodge viper
 2026-02-15 14:25:30 - INFO - Saved 245 auctions to data/auctions.jsonl
 ```
 
+## Price Prediction
+
+Once you have scraped data in `data/`, build a training dataset and train models:
+
+```bash
+python -m modeling.features                # writes data/processed/auctions.csv
+python modeling/train.py                    # trains/compares models, saves to models/
+```
+
+`train.py` compares linear regression, ridge regression, random forest, and gradient boosting
+models (all scikit-learn) using cross-validation and a held-out test split, then saves the
+best-performing pipeline to `models/best_pipeline.joblib`.
+
+Predict a sale price for a car:
+
+```bash
+python predict.py --make porsche --model 911 --year 2015 --mileage 30000 --transmission manual
+```
+
 ## Dependencies
 
 - **playwright**: Browser automation with async support
 - **python-dateutil**: ISO timestamp parsing (optional, using Python's built-in `datetime` module)
+- **pandas / numpy / scikit-learn / joblib**: Feature engineering, model training, and prediction
 
 ## Troubleshooting
 
@@ -189,4 +214,5 @@ playwright install chromium
 - Batch multi-make/model scraping
 - Automated scheduling with cron/APScheduler
 - Price history tracking and trend analysis
-- ML-based valuation prediction
+- Broader data collection across more makes/models for a larger training set
+- xgboost/lightgbm as additional model options in `modeling/train.py`
