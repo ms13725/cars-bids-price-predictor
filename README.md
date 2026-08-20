@@ -6,10 +6,10 @@ A high-performance asynchronous web scraper for carsandbids.com using Playwright
 
 - **Async/Await Architecture**: Built on `asyncio` and `async_playwright` for non-blocking I/O
 - **Network Interception**: Captures `/v2/autos/auctions` API responses directly instead of DOM parsing
-- **Sold-Only Filtering**: Automatically filters for `status == "sold"` listings
-- **Pagination Support**: Programmatically detects and clicks next-page navigation
-- **Checkpoint System**: Optional `--since` flag for idempotent, incremental updates
-- **Rate Limiting**: Configurable delays between pagination requests
+- **Sold-Only Filtering**: Automatically filters for `status == "sold"` / `"sold_after"` listings
+- **Direct URL Pagination**: Calculates total pages from the reported auction count and navigates page-by-page via URL, rather than clicking a "Next" button
+- **Checkpoint System**: Optional `--since` flag for idempotent, incremental updates (accepts a full ISO timestamp or a date-only `YYYY-MM-DD` value)
+- **Rate Limiting**: Configurable delays between pagination requests, with optional jitter
 - **JSONL Output**: Line-delimited JSON for streaming and incremental storage
 - **Comprehensive Logging**: Detailed debug and error reporting
 
@@ -37,24 +37,34 @@ Scrape Dodge Viper auctions:
 python scraper.py dodge viper
 ```
 
+Model is optional — omit it to search across all models for a make:
+
+```bash
+python scraper.py dodge
+```
+
 ### Advanced Options
 
 ```bash
 python scraper.py dodge viper \
   --output auctions.jsonl \
   --delay 3.0 \
-  --since "2026-01-01T00:00:00Z"
+  --jitter \
+  --since "2026-01-01"
 ```
 
 ### CLI Arguments
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `make` | Vehicle make (e.g., 'dodge') | Required |
-| `model` | Vehicle model (e.g., 'viper') | Required |
-| `-o, --output` | Output JSONL file path | `auctions.jsonl` |
-| `-d, --delay` | Rate limit delay in seconds | `2.0` |
-| `--since` | ISO timestamp checkpoint (skip older auctions) | None |
+| `make` | Vehicle make (e.g., 'dodge' or 'aston martin') | Required |
+| `model` | Vehicle model (e.g., 'viper') | None (searches all models for the make) |
+| `-o, --output` | Output JSONL file path (written under `data/`) | `auctions.jsonl` |
+| `-d, --delay` | Rate limit delay in seconds between pages | `2.0` |
+| `--jitter` | Add random jitter (0.5x-1.5x) to the delay between pages | Off |
+| `--since` | Checkpoint — skip auctions older than this. Accepts a full ISO timestamp (`2026-01-01T00:00:00Z`) or a date (`2026-01-01`) | None |
+
+Output is always written to `data/<output_file>`, so `--output auctions.jsonl` produces `data/auctions.jsonl`.
 
 ## Output Format
 
@@ -65,6 +75,7 @@ The scraper outputs line-delimited JSON (JSONL) with the following fields for ea
   "id": "12345",
   "title": "2009 Dodge Viper ACR",
   "sub_title": "Premium Condition",
+  "transmission": "6-Speed Manual",
   "mileage": 15000,
   "sale_amount": 75000,
   "auction_end": "2026-02-15T18:30:00Z"
@@ -75,10 +86,10 @@ Each line is a complete JSON object representing one auction.
 
 ## Checkpoint Feature
 
-The `--since` flag enables idempotent scraping. When provided with an ISO timestamp:
+The `--since` flag enables idempotent scraping. When provided with a timestamp (ISO format or a plain `YYYY-MM-DD` date):
 
-1. Auctions with `auction_end` older than the checkpoint are skipped
-2. Once all auctions in a page batch are older than the checkpoint, scraping stops
+1. Auctions are assumed to arrive newest-first within each page batch
+2. As soon as an auction's `auction_end` is older than the checkpoint, extraction stops for that batch and pagination halts after the current page
 3. Prevents duplicate entries and redundant processing
 
 ### Example: Incremental Updates
@@ -88,7 +99,7 @@ The `--since` flag enables idempotent scraping. When provided with an ISO timest
 python scraper.py dodge viper --output auctions.jsonl
 
 # Increment from last checkpoint (append only new auctions)
-python scraper.py dodge viper --output auctions.jsonl --since "2026-02-01T00:00:00Z"
+python scraper.py dodge viper --output auctions.jsonl --since "2026-02-01"
 ```
 
 ## Architecture
@@ -105,17 +116,17 @@ This is significantly more reliable than DOM parsing, as it bypasses JavaScript 
 ### Pagination
 
 The scraper:
-1. Loads the initial search page
-2. Waits for network responses
-3. Extracts sold auctions from all responses
-4. Looks for a "Next" button in the UI
-5. Clicks it and repeats until no more pages exist
+1. Loads the initial search page and reads the `total` auction count from the first intercepted response
+2. Computes the total number of pages as `ceil(total_auctions / 30)`
+3. Reads the query parameters (including the search session id) from the current page URL
+4. Navigates directly to each subsequent page by rewriting the `page` query parameter and calling `page.goto()` — no button-clicking involved
+5. Waits for that page's network payload, extracts sold auctions, and repeats until all pages are fetched or a checkpoint stops it
 
 ### Error Handling
 
 - **Connection Timeouts**: Caught and logged; scraping halts gracefully
-- **Missing JSON Fields**: Auctions with missing required fields are skipped with warnings
-- **Element Selection Failures**: Multiple selector patterns tried; pagination stops if all fail
+- **Missing JSON Fields**: Auctions with missing required fields are skipped, with the specific missing fields logged
+- **Page Navigation Failures**: If a page's network payload doesn't arrive within the timeout, pagination stops
 - **Invalid Timestamps**: Malformed dates are logged and skipped
 
 ## Logging
@@ -136,11 +147,12 @@ $ python scraper.py dodge viper
 2026-02-15 14:22:03 - INFO - Navigating to https://carsandbids.com/search/dodge/viper
 2026-02-15 14:22:05 - INFO - Total auctions available: 245
 2026-02-15 14:22:06 - INFO - Page 1: Collected 15 auctions so far
-2026-02-15 14:22:09 - INFO - Clicked next page button
+2026-02-15 14:22:06 - INFO - Total calculated pages to fetch: 9
+2026-02-15 14:22:09 - INFO - Navigating directly to page 2/9...
 2026-02-15 14:22:10 - INFO - Page 2: Collected 8 auctions, total: 23
 ...
 2026-02-15 14:25:30 - INFO - Scraping complete: 245 auctions collected
-2026-02-15 14:25:30 - INFO - Saved 245 auctions to auctions.jsonl
+2026-02-15 14:25:30 - INFO - Saved 245 auctions to data/auctions.jsonl
 ```
 
 ## Dependencies
